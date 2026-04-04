@@ -6,6 +6,7 @@ import { ENDPOINTS } from "@/constants/api";
 import { QUERY_KEYS } from "@/lib/query";
 import { toast } from "@/hooks/use-toast";
 import { cn, formatDate, statusColors, priorityColors } from "@/lib/utils";
+import { notifyPMsFeatureSubmitted } from "@/lib/whatsapp";
 import PageHeader from "@/components/shared/PageHeader";
 import { EmptyState } from "@/components/shared/StatCard";
 import { Button } from "@/components/ui/button";
@@ -15,7 +16,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
-import type { PaginatedResponse, FeatureRequest, Project } from "@/types";
+import type { PaginatedResponse, FeatureRequest, Project, User } from "@/types";
 
 export default function FeaturesPage() {
   const qc = useQueryClient();
@@ -37,15 +38,42 @@ export default function FeaturesPage() {
     },
   });
 
-  const { data: projects } = useQuery({ queryKey: QUERY_KEYS.projects(), queryFn: () => api.get<PaginatedResponse<Project>>(ENDPOINTS.PROJECTS, { params: { page_size: 100 } }).then((r) => r.data) });
+  const { data: projects } = useQuery({
+    queryKey: QUERY_KEYS.projects(),
+    queryFn: () => api.get<PaginatedResponse<Project>>(ENDPOINTS.PROJECTS, { params: { page_size: 100 } }).then((r) => r.data),
+  });
+
+  const { data: members } = useQuery({
+    queryKey: QUERY_KEYS.members(),
+    queryFn: () => api.get<PaginatedResponse<User>>(ENDPOINTS.MEMBERS, { params: { page_size: 100 } }).then((r) => r.data),
+  });
 
   const saveMutation = useMutation({
-    mutationFn: (payload: any) => editId ? api.patch(ENDPOINTS.FEATURE(editId), payload) : api.post(ENDPOINTS.FEATURES, payload),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["features"] }); toast({ title: editId ? "Feature updated" : "Feature request created" }); resetForm(); },
+    mutationFn: (payload: any) =>
+      editId
+        ? api.patch(ENDPOINTS.FEATURE(editId), payload).then((r) => r.data)
+        : api.post(ENDPOINTS.FEATURES, payload).then((r) => r.data),
+    onSuccess: (savedFeature: FeatureRequest) => {
+      qc.invalidateQueries({ queryKey: ["features"] });
+      toast({ title: editId ? "Feature updated" : "Feature request created" });
+
+      // ── WhatsApp notification to PMs (new requests only) ──
+      if (!editId) {
+        const pms = (members?.results || []).filter((m) => m.role === "pm" || m.role === "admin");
+        const projectName = projects?.results.find((p) => p.id === savedFeature.project)?.name;
+        notifyPMsFeatureSubmitted(pms, savedFeature, projectName);
+      }
+      // ──────────────────────────────────────────────────────
+
+      resetForm();
+    },
     onError: (err: any) => toast({ variant: "destructive", title: "Error", description: err?.response?.data?.detail || "Failed" }),
   });
 
-  const resetForm = () => { setTitle(""); setDescription(""); setPriority("medium"); setStatus("requested"); setProjectId(""); setEditId(null); setOpen(false); };
+  const resetForm = () => {
+    setTitle(""); setDescription(""); setPriority("medium");
+    setStatus("requested"); setProjectId(""); setEditId(null); setOpen(false);
+  };
 
   const features = data?.results || [];
   const statuses = ["requested", "planned", "in_sprint", "shipped"];
@@ -58,7 +86,10 @@ export default function FeaturesPage() {
 
       <Select value={statusFilter} onValueChange={setStatusFilter}>
         <SelectTrigger className="w-40"><SelectValue placeholder="Status" /></SelectTrigger>
-        <SelectContent><SelectItem value="all">All</SelectItem>{statuses.map((s) => <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>)}</SelectContent>
+        <SelectContent>
+          <SelectItem value="all">All</SelectItem>
+          {statuses.map((s) => <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>)}
+        </SelectContent>
       </Select>
 
       {features.length === 0 && !isLoading ? (
@@ -66,7 +97,11 @@ export default function FeaturesPage() {
       ) : (
         <div className="space-y-2">
           {features.map((f) => (
-            <div key={f.id} onClick={() => { setTitle(f.title); setDescription(f.description); setPriority(f.priority); setStatus(f.status); setProjectId(f.project); setEditId(f.id); setOpen(true); }} className="flex items-center justify-between rounded-lg border bg-card px-4 py-3 cursor-pointer hover:shadow-sm transition-shadow">
+            <div
+              key={f.id}
+              onClick={() => { setTitle(f.title); setDescription(f.description); setPriority(f.priority); setStatus(f.status); setProjectId(f.project); setEditId(f.id); setOpen(true); }}
+              className="flex items-center justify-between rounded-lg border bg-card px-4 py-3 cursor-pointer hover:shadow-sm transition-shadow"
+            >
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <p className="text-sm font-medium truncate">{f.title}</p>
@@ -90,10 +125,28 @@ export default function FeaturesPage() {
             <div className="space-y-2"><Label>Title</Label><Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Feature title" /></div>
             <div className="space-y-2"><Label>Description</Label><Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} /></div>
             <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2"><Label>Priority</Label><Select value={priority} onValueChange={setPriority}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{["low", "medium", "high"].map((p) => <SelectItem key={p} value={p}>{p}</SelectItem>)}</SelectContent></Select></div>
-              <div className="space-y-2"><Label>Status</Label><Select value={status} onValueChange={setStatus}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{statuses.map((s) => <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>)}</SelectContent></Select></div>
+              <div className="space-y-2">
+                <Label>Priority</Label>
+                <Select value={priority} onValueChange={setPriority}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>{["low", "medium", "high"].map((p) => <SelectItem key={p} value={p}>{p}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label>Status</Label>
+                <Select value={status} onValueChange={setStatus}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>{statuses.map((s) => <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
             </div>
-            <div className="space-y-2"><Label>Project</Label><Select value={projectId} onValueChange={setProjectId}><SelectTrigger><SelectValue placeholder="Select..." /></SelectTrigger><SelectContent>{(projects?.results || []).map((p: any) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent></Select></div>
+            <div className="space-y-2">
+              <Label>Project</Label>
+              <Select value={projectId} onValueChange={setProjectId}>
+                <SelectTrigger><SelectValue placeholder="Select..." /></SelectTrigger>
+                <SelectContent>{(projects?.results || []).map((p: any) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
+              </Select>
+            </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={resetForm}>Cancel</Button>

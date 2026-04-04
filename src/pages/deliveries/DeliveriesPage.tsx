@@ -6,6 +6,7 @@ import { ENDPOINTS } from "@/constants/api";
 import { QUERY_KEYS } from "@/lib/query";
 import { toast } from "@/hooks/use-toast";
 import { formatDate } from "@/lib/utils";
+import { notifyDeliveryLogged } from "@/lib/whatsapp";
 import PageHeader from "@/components/shared/PageHeader";
 import { EmptyState } from "@/components/shared/StatCard";
 import { Button } from "@/components/ui/button";
@@ -30,11 +31,26 @@ export default function DeliveriesPage() {
     queryFn: () => api.get<PaginatedResponse<Delivery>>(ENDPOINTS.DELIVERIES, { params: { page_size: 100 } }).then((r) => r.data),
   });
 
-  const { data: projects } = useQuery({ queryKey: QUERY_KEYS.projects(), queryFn: () => api.get<PaginatedResponse<Project>>(ENDPOINTS.PROJECTS, { params: { page_size: 100 } }).then((r) => r.data) });
+  const { data: projects } = useQuery({
+    queryKey: QUERY_KEYS.projects(),
+    queryFn: () => api.get<PaginatedResponse<Project>>(ENDPOINTS.PROJECTS, { params: { page_size: 100 } }).then((r) => r.data),
+  });
 
   const createMutation = useMutation({
-    mutationFn: (payload: any) => api.post(ENDPOINTS.DELIVERIES, payload),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["deliveries"] }); toast({ title: "Delivery logged" }); setOpen(false); setVersion(""); setDeliveryDate(""); setChangelog(""); setProjectId(""); },
+    mutationFn: (payload: any) => api.post(ENDPOINTS.DELIVERIES, payload).then((r) => r.data),
+    onSuccess: (savedDelivery: Delivery) => {
+      qc.invalidateQueries({ queryKey: ["deliveries"] });
+      toast({ title: "Delivery logged" });
+
+      // ── WhatsApp notification to client ───────────────
+      const proj = projects?.results.find((p) => p.id === savedDelivery.project);
+      if (proj) {
+        notifyDeliveryLogged(proj, savedDelivery);
+      }
+      // ──────────────────────────────────────────────────
+
+      setOpen(false); setVersion(""); setDeliveryDate(""); setChangelog(""); setProjectId("");
+    },
     onError: (err: any) => toast({ variant: "destructive", title: "Error", description: err?.response?.data?.detail || "Failed" }),
   });
 
@@ -70,7 +86,13 @@ export default function DeliveriesPage() {
         <DialogContent>
           <DialogHeader><DialogTitle>Log delivery</DialogTitle><DialogDescription>Record a new delivery for a project</DialogDescription></DialogHeader>
           <div className="space-y-4">
-            <div className="space-y-2"><Label>Project</Label><Select value={projectId} onValueChange={setProjectId}><SelectTrigger><SelectValue placeholder="Select project" /></SelectTrigger><SelectContent>{(projects?.results || []).map((p: any) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent></Select></div>
+            <div className="space-y-2">
+              <Label>Project</Label>
+              <Select value={projectId} onValueChange={setProjectId}>
+                <SelectTrigger><SelectValue placeholder="Select project" /></SelectTrigger>
+                <SelectContent>{(projects?.results || []).map((p: any) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
+              </Select>
+            </div>
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2"><Label>Version</Label><Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="v1.0.0" /></div>
               <div className="space-y-2"><Label>Delivery date</Label><Input type="date" value={deliveryDate} onChange={(e) => setDeliveryDate(e.target.value)} /></div>
@@ -79,7 +101,10 @@ export default function DeliveriesPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button disabled={createMutation.isPending || !projectId || !version || !deliveryDate || !changelog} onClick={() => createMutation.mutate({ project: projectId, version, delivery_date: deliveryDate, changelog })}>
+            <Button
+              disabled={createMutation.isPending || !projectId || !version || !deliveryDate || !changelog}
+              onClick={() => createMutation.mutate({ project: projectId, version, delivery_date: deliveryDate, changelog })}
+            >
               {createMutation.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Log delivery
             </Button>
           </DialogFooter>

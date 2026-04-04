@@ -7,6 +7,7 @@ import { QUERY_KEYS } from "@/lib/query";
 import { useAuthStore } from "@/lib/auth";
 import { toast } from "@/hooks/use-toast";
 import { cn, formatDate, priorityColors, statusColors } from "@/lib/utils";
+import { notifyTaskAssigned, notifyTaskUpdated } from "@/lib/whatsapp";
 import PageHeader from "@/components/shared/PageHeader";
 import { EmptyState } from "@/components/shared/StatCard";
 import { Button } from "@/components/ui/button";
@@ -15,7 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
-import type { PaginatedResponse, Task, User, Project } from "@/types";
+import type { PaginatedResponse, Task, TaskStatus, User, Project } from "@/types";
 
 export default function TasksPage() {
   const qc = useQueryClient();
@@ -24,7 +25,6 @@ export default function TasksPage() {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
 
-  // Form state
   const [title, setTitle] = useState("");
   const [priority, setPriority] = useState("medium");
   const [status, setStatus] = useState("todo");
@@ -32,6 +32,9 @@ export default function TasksPage() {
   const [project, setProject] = useState("");
   const [dueDate, setDueDate] = useState("");
   const [editId, setEditId] = useState<string | null>(null);
+
+  // ── Snapshot of task before editing (for change detection) ──
+  const [prevTask, setPrevTask] = useState<Partial<Task> | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: QUERY_KEYS.tasks({ statusFilter, search }),
@@ -45,13 +48,15 @@ export default function TasksPage() {
 
   const { data: members } = useQuery({
     queryKey: QUERY_KEYS.members(),
-    queryFn: () => api.get<PaginatedResponse<User>>(ENDPOINTS.MEMBERS, { params: { page_size: 100 } }).then((r) => r.data),
+    queryFn: () =>
+      api.get<PaginatedResponse<User>>(ENDPOINTS.MEMBERS, { params: { page_size: 100 } }).then((r) => r.data),
     enabled: user?.role !== "developer",
   });
 
   const { data: projects } = useQuery({
     queryKey: QUERY_KEYS.projects(),
-    queryFn: () => api.get<PaginatedResponse<Project>>(ENDPOINTS.PROJECTS, { params: { page_size: 100 } }).then((r) => r.data),
+    queryFn: () =>
+      api.get<PaginatedResponse<Project>>(ENDPOINTS.PROJECTS, { params: { page_size: 100 } }).then((r) => r.data),
     enabled: user?.role !== "developer",
   });
 
@@ -60,27 +65,75 @@ export default function TasksPage() {
       editId
         ? api.patch(ENDPOINTS.TASK(editId), payload).then((r) => r.data)
         : api.post(ENDPOINTS.TASKS, payload).then((r) => r.data),
-    onSuccess: () => {
+    onSuccess: (savedTask: Task) => {
       qc.invalidateQueries({ queryKey: ["tasks"] });
       toast({ title: editId ? "Task updated" : "Task created" });
+
+      // ── WhatsApp notification ──────────────────────────
+      const assigneeDetail =
+        savedTask.assignee_detail ??
+        members?.results.find((m) => m.id === savedTask.assignee);
+      const projectName = projects?.results.find((p) => p.id === savedTask.project)?.name;
+
+      if (editId) {
+        notifyTaskUpdated(assigneeDetail, savedTask, projectName, prevTask ?? undefined);
+      } else {
+        notifyTaskAssigned(assigneeDetail, savedTask, projectName);
+      }
+      // ──────────────────────────────────────────────────
+
+      setPrevTask(null);
       resetForm();
     },
-    onError: (err: any) => toast({ variant: "destructive", title: "Error", description: err?.response?.data?.detail || "Failed" }),
+    onError: (err: any) =>
+      toast({ variant: "destructive", title: "Error", description: err?.response?.data?.detail || "Failed" }),
   });
 
   const statusMutation = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: string }) => api.patch(ENDPOINTS.TASK(id), { status }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["tasks"] }),
+    mutationFn: ({ id, status, prevStatus }: { id: string; status: string; prevStatus: TaskStatus }) =>
+      api.patch(ENDPOINTS.TASK(id), { status }).then((r) => r.data),
+    onSuccess: (updatedTask: Task, variables) => {
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+
+      // ── WhatsApp on status change — highlight old → new ──
+      const assigneeDetail =
+        updatedTask.assignee_detail ??
+        members?.results.find((m) => m.id === updatedTask.assignee);
+      const projectName = projects?.results.find((p) => p.id === updatedTask.project)?.name;
+      notifyTaskUpdated(assigneeDetail, updatedTask, projectName, { status: variables.prevStatus });
+      // ──────────────────────────────────────────────────
+    },
   });
 
   const resetForm = () => {
-    setTitle(""); setPriority("medium"); setStatus("todo"); setAssignee(""); setProject(""); setDueDate(""); setEditId(null); setOpen(false);
+    setTitle("");
+    setPriority("medium");
+    setStatus("todo");
+    setAssignee("");
+    setProject("");
+    setDueDate("");
+    setEditId(null);
+    setPrevTask(null);
+    setOpen(false);
   };
 
+  // Capture full snapshot before opening edit dialog
   const openEdit = (t: Task) => {
-    setTitle(t.title); setPriority(t.priority); setStatus(t.status);
-    setAssignee(t.assignee || ""); setProject(t.project || "");
-    setDueDate(t.due_date || ""); setEditId(t.id); setOpen(true);
+    setPrevTask({
+      title: t.title,
+      status: t.status,
+      priority: t.priority,
+      assignee: t.assignee,
+      due_date: t.due_date,
+    });
+    setTitle(t.title);
+    setPriority(t.priority);
+    setStatus(t.status);
+    setAssignee(t.assignee || "");
+    setProject(t.project || "");
+    setDueDate(t.due_date || "");
+    setEditId(t.id);
+    setOpen(true);
   };
 
   const handleSave = () => {
@@ -103,19 +156,24 @@ export default function TasksPage() {
         </Button>
       </PageHeader>
 
-      {/* Filters */}
       <div className="flex flex-wrap items-center gap-3">
-        <Input placeholder="Search tasks..." value={search} onChange={(e) => setSearch(e.target.value)} className="w-64" />
+        <Input
+          placeholder="Search tasks..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="w-64"
+        />
         <Select value={statusFilter} onValueChange={setStatusFilter}>
           <SelectTrigger className="w-40"><SelectValue placeholder="Status" /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All statuses</SelectItem>
-            {statuses.map((s) => <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>)}
+            {statuses.map((s) => (
+              <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>
+            ))}
           </SelectContent>
         </Select>
       </div>
 
-      {/* Kanban columns */}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         {statuses.map((col) => {
           const colTasks = tasks.filter((t) => t.status === col);
@@ -160,7 +218,6 @@ export default function TasksPage() {
         })}
       </div>
 
-      {/* Create/Edit dialog */}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
           <DialogHeader>
@@ -170,7 +227,11 @@ export default function TasksPage() {
           <div className="space-y-4">
             <div className="space-y-2">
               <Label>Title</Label>
-              <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Task title" />
+              <Input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Task title"
+              />
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
@@ -178,7 +239,9 @@ export default function TasksPage() {
                 <Select value={priority} onValueChange={setPriority}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    {["low", "medium", "high", "critical"].map((p) => <SelectItem key={p} value={p}>{p}</SelectItem>)}
+                    {["low", "medium", "high", "critical"].map((p) => (
+                      <SelectItem key={p} value={p}>{p}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
@@ -187,7 +250,9 @@ export default function TasksPage() {
                 <Select value={status} onValueChange={setStatus}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    {statuses.map((s) => <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>)}
+                    {statuses.map((s) => (
+                      <SelectItem key={s} value={s}>{s.replace("_", " ")}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
@@ -199,7 +264,9 @@ export default function TasksPage() {
                   <Select value={assignee} onValueChange={setAssignee}>
                     <SelectTrigger><SelectValue placeholder="Select..." /></SelectTrigger>
                     <SelectContent>
-                      {(members?.results || []).map((m) => <SelectItem key={m.id} value={m.id}>{m.full_name}</SelectItem>)}
+                      {(members?.results || []).map((m) => (
+                        <SelectItem key={m.id} value={m.id}>{m.full_name}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
@@ -208,7 +275,9 @@ export default function TasksPage() {
                   <Select value={project} onValueChange={setProject}>
                     <SelectTrigger><SelectValue placeholder="Select..." /></SelectTrigger>
                     <SelectContent>
-                      {(projects?.results || []).map((p: any) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
+                      {(projects?.results || []).map((p: any) => (
+                        <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
